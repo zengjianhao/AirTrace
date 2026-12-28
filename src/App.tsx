@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, Plus, Search, Upload, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, Plus, RefreshCw, Search, Upload, X } from 'lucide-react';
 import { FlightCard } from './components/FlightCard';
 import { FlightFormModal } from './components/FlightFormModal';
 import { FlightMap } from './components/FlightMap';
 import { ImportExportModal } from './components/ImportExportModal';
+import type { ImportModalTab } from './components/ImportExportModal';
 import { PassportExportModal } from './components/PassportExportModal';
 import { PassportPanel } from './components/PassportPanel';
 import type {
@@ -13,6 +14,14 @@ import type {
   FlightRecord,
 } from './types/flight';
 import { computeFlightAnalytics, enrichFlights } from './utils/flightMath';
+import {
+  clearNotionSyncConfig,
+  fetchNotionFlights,
+  loadNotionSyncConfig,
+  normalizeWorkerUrl,
+  saveNotionSyncConfig,
+} from './utils/notionSync';
+import type { NotionSyncConfig, NotionSyncResult } from './utils/notionSync';
 import {
   createFlightId,
   loadCustomAirports,
@@ -35,8 +44,15 @@ export function App() {
   const [formOpen, setFormOpen] = useState(false);
   const [editingFlight, setEditingFlight] = useState<EnrichedFlight | null>(null);
   const [importOpen, setImportOpen] = useState(false);
+  const [importInitialTab, setImportInitialTab] = useState<ImportModalTab>('import');
   const [exportOpen, setExportOpen] = useState(false);
   const [exportGlobeRotation, setExportGlobeRotation] = useState<[number, number] | null>(null);
+
+  const [notionSyncConfig, setNotionSyncConfig] = useState<NotionSyncConfig | null>(() =>
+    loadNotionSyncConfig()
+  );
+  const [isSyncingNotion, setIsSyncingNotion] = useState(false);
+  const didAutoSyncRef = useRef(false);
 
   useEffect(() => {
     saveFlights(records);
@@ -232,6 +248,43 @@ export function App() {
     setRecords((prev) => [...prev, ...withIds]);
   };
 
+  const handleSyncNotion = useCallback(
+    async (
+      cfg: Pick<NotionSyncConfig, 'workerUrl' | 'syncKey'>
+    ): Promise<NotionSyncResult> => {
+      setIsSyncingNotion(true);
+      try {
+        const result = await fetchNotionFlights(cfg, customAirports);
+        const saved: NotionSyncConfig = {
+          workerUrl: normalizeWorkerUrl(cfg.workerUrl),
+          syncKey: cfg.syncKey.trim(),
+          lastSyncedAt: result.syncedAt,
+        };
+        saveNotionSyncConfig(saved);
+        setNotionSyncConfig(saved);
+        setRecords(result.flights);
+        return result;
+      } finally {
+        setIsSyncingNotion(false);
+      }
+    },
+    [customAirports]
+  );
+
+  const handleDisconnectNotion = useCallback(() => {
+    clearNotionSyncConfig();
+    setNotionSyncConfig(null);
+  }, []);
+
+  // Silent background refresh on startup when Notion Sync is configured on this browser
+  useEffect(() => {
+    if (didAutoSyncRef.current || !notionSyncConfig) return;
+    didAutoSyncRef.current = true;
+    handleSyncNotion(notionSyncConfig).catch(() => {
+      // Keep cached flights cleanly if offline or Worker is unreachable
+    });
+  }, [notionSyncConfig, handleSyncNotion]);
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-black text-[#F5F5F7]">
       {/* ==================== RESTRAINED TOP BAR (48px) ==================== */}
@@ -315,10 +368,31 @@ export function App() {
             <ChevronDown className="pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 h-3 w-3 text-[#71717A]" />
           </div>
 
+          {notionSyncConfig && (
+            <button
+              type="button"
+              disabled={isSyncingNotion}
+              onClick={() => {
+                handleSyncNotion(notionSyncConfig).catch(() => {
+                  setImportInitialTab('notion');
+                  setImportOpen(true);
+                });
+              }}
+              title="Sync from Notion"
+              aria-label="Sync from Notion"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-[#A1A1AA] transition hover:bg-white/[0.07] hover:text-[#F5F5F7] disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isSyncingNotion ? 'animate-spin' : ''}`} />
+            </button>
+          )}
+
           <button
             type="button"
-            onClick={() => setImportOpen(true)}
-            title="Import / Backup"
+            onClick={() => {
+              setImportInitialTab('import');
+              setImportOpen(true);
+            }}
+            title="Import / Sync"
             className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-[#A1A1AA] transition hover:bg-white/[0.07] hover:text-[#F5F5F7]"
           >
             <Upload className="h-3.5 w-3.5" />
@@ -390,11 +464,14 @@ export function App() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => setImportOpen(true)}
+                        onClick={() => {
+                          setImportInitialTab('import');
+                          setImportOpen(true);
+                        }}
                         className="inline-flex items-center gap-1.5 rounded-full bg-white/[0.07] px-3.5 py-1.5 text-xs font-medium text-[#E4E4E7] ring-1 ring-white/[0.09] transition hover:bg-white/[0.12] hover:text-white"
                       >
                         <Upload className="h-3.5 w-3.5" />
-                        <span>Import JSON</span>
+                        <span>Import / Sync</span>
                       </button>
                     </div>
                   </div>
@@ -517,8 +594,11 @@ export function App() {
 
       <ImportExportModal
         isOpen={importOpen}
+        initialTab={importInitialTab}
         existingFlights={records}
         customAirports={customAirports}
+        notionSyncConfig={notionSyncConfig}
+        isSyncingNotion={isSyncingNotion}
         onClose={() => setImportOpen(false)}
         onImportRecords={handleImportRecords}
         onReplaceAllFlights={(next) => setRecords(next)}
@@ -527,6 +607,8 @@ export function App() {
           setSelectedFlightId(null);
           setYearFilter('all');
         }}
+        onSyncNotion={handleSyncNotion}
+        onDisconnectNotion={handleDisconnectNotion}
       />
 
       <PassportExportModal

@@ -3,23 +3,37 @@ import {
   AlertCircle,
   CheckCircle2,
   Download,
+  Eye,
+  EyeOff,
   FileJson,
+  RefreshCw,
   Trash2,
+  Unlink,
   Upload,
   X,
 } from 'lucide-react';
 import type { Airport, FlightRecord } from '../types/flight';
+import type { NotionSyncConfig, NotionSyncResult } from '../utils/notionSync';
 import { exportFlightsToCsv, parseTabularFlights } from '../utils/parser';
 import { createFlightId } from '../utils/storage';
 
+export type ImportModalTab = 'import' | 'notion' | 'backup';
+
 interface ImportExportModalProps {
   isOpen: boolean;
+  initialTab?: ImportModalTab;
   existingFlights: FlightRecord[];
   customAirports: Airport[];
+  notionSyncConfig: NotionSyncConfig | null;
+  isSyncingNotion: boolean;
   onClose: () => void;
   onImportRecords: (records: Omit<FlightRecord, 'id'>[]) => void;
   onReplaceAllFlights: (records: FlightRecord[]) => void;
   onClearAllFlights: () => void;
+  onSyncNotion: (
+    config: Pick<NotionSyncConfig, 'workerUrl' | 'syncKey'>
+  ) => Promise<NotionSyncResult>;
+  onDisconnectNotion: () => void;
 }
 
 const SAMPLE_PASTE = `CA1501\t北京首都\t上海虹桥\t中国国航\t2025年4月12日
@@ -64,33 +78,64 @@ function normalizeImportedJson(parsed: unknown): FlightRecord[] {
   return normalized;
 }
 
+function formatSyncTimestamp(iso?: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
+
 export const ImportExportModal: React.FC<ImportExportModalProps> = ({
   isOpen,
+  initialTab = 'import',
   existingFlights,
   customAirports,
+  notionSyncConfig,
+  isSyncingNotion,
   onClose,
   onImportRecords,
   onReplaceAllFlights,
   onClearAllFlights,
+  onSyncNotion,
+  onDisconnectNotion,
 }) => {
-  const [tab, setTab] = useState<'import' | 'backup'>('import');
+  const [tab, setTab] = useState<ImportModalTab>(initialTab);
   const [rawText, setRawText] = useState('');
   const [skipDuplicates, setSkipDuplicates] = useState(true);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
 
+  // Notion Sync form fields
+  const [workerUrl, setWorkerUrl] = useState(notionSyncConfig?.workerUrl ?? '');
+  const [syncKey, setSyncKey] = useState(notionSyncConfig?.syncKey ?? '');
+  const [showKey, setShowKey] = useState(false);
+  const [skippedRows, setSkippedRows] = useState<
+    Array<{ label: string; reason: string }>
+  >([]);
+
   useEffect(() => {
     if (!isOpen) return;
+    setTab(initialTab);
     setStatusMsg(null);
     setErrorMsg(null);
     setConfirmClear(false);
+    setSkippedRows([]);
+    setWorkerUrl(notionSyncConfig?.workerUrl ?? '');
+    setSyncKey(notionSyncConfig?.syncKey ?? '');
+    setShowKey(false);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [isOpen, onClose]);
+  }, [isOpen, initialTab, notionSyncConfig, onClose]);
 
   const parsedRows = useMemo(
     () => parseTabularFlights(rawText, customAirports),
@@ -162,6 +207,31 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
     reader.readAsText(file);
   };
 
+  const handleNotionSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setSkippedRows([]);
+    try {
+      const result = await onSyncNotion({ workerUrl, syncKey });
+      setSkippedRows(result.skipped);
+      setStatusMsg(
+        result.skipped.length > 0
+          ? `Synced ${result.flights.length} flights (${result.skipped.length} skipped)`
+          : `Synced ${result.flights.length} flights from Notion`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Notion sync failed');
+    }
+  };
+
+  const switchTab = (next: ImportModalTab) => {
+    setTab(next);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setConfirmClear(false);
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-md"
@@ -172,14 +242,14 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="Import & Backup"
+        aria-label="Import & Sync"
         className="w-full max-w-xl max-h-[88vh] overflow-y-auto rounded-[20px] bg-[#151519] p-6"
         style={{
           boxShadow: '0 0 0 1px rgba(255,255,255,0.11), 0 28px 70px -16px rgba(0,0,0,0.9)',
         }}
       >
         <div className="flex items-center justify-between pb-4 border-b border-white/[0.07]">
-          <h2 className="text-base font-semibold text-[#F5F5F7]">Import & Backup</h2>
+          <h2 className="text-base font-semibold text-[#F5F5F7]">Import & Sync</h2>
           <button
             type="button"
             aria-label="Close modal"
@@ -193,11 +263,7 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
         <div className="mt-4 inline-flex rounded-xl bg-[#0B0B0E] p-1 ring-1 ring-white/[0.08]">
           <button
             type="button"
-            onClick={() => {
-              setTab('import');
-              setErrorMsg(null);
-              setStatusMsg(null);
-            }}
+            onClick={() => switchTab('import')}
             className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
               tab === 'import'
                 ? 'bg-white/[0.12] text-[#F5F5F7]'
@@ -208,19 +274,28 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => {
-              setTab('backup');
-              setErrorMsg(null);
-              setStatusMsg(null);
-              setConfirmClear(false);
-            }}
+            onClick={() => switchTab('notion')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+              tab === 'notion'
+                ? 'bg-white/[0.12] text-[#F5F5F7]'
+                : 'text-[#71717A] hover:text-[#D4D4D8]'
+            }`}
+          >
+            <span>Notion Sync</span>
+            {notionSyncConfig && (
+              <span className="h-1.5 w-1.5 rounded-full bg-[#30D158]" />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => switchTab('backup')}
             className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
               tab === 'backup'
                 ? 'bg-white/[0.12] text-[#F5F5F7]'
                 : 'text-[#71717A] hover:text-[#D4D4D8]'
             }`}
           >
-            Export & Backup
+            Backup
           </button>
         </div>
 
@@ -365,6 +440,128 @@ export const ImportExportModal: React.FC<ImportExportModalProps> = ({
               </button>
             </div>
           </div>
+        ) : tab === 'notion' ? (
+          <form onSubmit={handleNotionSubmit} className="mt-4 space-y-4">
+            <div className="rounded-2xl bg-[#0B0B0E] p-4 ring-1 ring-white/[0.07] space-y-3.5">
+              <div>
+                <label className="block text-[11px] font-medium text-[#A1A1AA] mb-1.5">
+                  Cloudflare Worker URL
+                </label>
+                <input
+                  type="url"
+                  required
+                  value={workerUrl}
+                  onChange={(e) => setWorkerUrl(e.target.value)}
+                  placeholder="https://airtrace-notion-sync.your-subdomain.workers.dev"
+                  className="w-full rounded-xl bg-[#141418] px-3 py-2 font-mono-num text-xs text-[#F5F5F7] placeholder-[#52525B] ring-1 ring-white/[0.09] outline-none transition focus:ring-white/30"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-[#A1A1AA] mb-1.5">
+                  Access Key
+                </label>
+                <div className="relative">
+                  <input
+                    type={showKey ? 'text' : 'password'}
+                    required
+                    value={syncKey}
+                    onChange={(e) => setSyncKey(e.target.value)}
+                    placeholder="Your private SYNC_KEY"
+                    className="w-full rounded-xl bg-[#141418] pl-3 pr-9 py-2 font-mono-num text-xs text-[#F5F5F7] placeholder-[#52525B] ring-1 ring-white/[0.09] outline-none transition focus:ring-white/30"
+                  />
+                  <button
+                    type="button"
+                    aria-label={showKey ? 'Hide access key' : 'Show access key'}
+                    onClick={() => setShowKey((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#71717A] hover:text-[#D4D4D8]"
+                  >
+                    {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-[#71717A]">
+                <span>Stored only in this browser. Syncs read-only on page load.</span>
+                {notionSyncConfig?.lastSyncedAt && (
+                  <span className="font-mono-num shrink-0 text-[#A1A1AA]">
+                    Last: {formatSyncTimestamp(notionSyncConfig.lastSyncedAt)}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {statusMsg && (
+              <div className="rounded-xl bg-[#30D158]/15 px-3 py-2 text-xs text-[#30D158]">
+                {statusMsg}
+              </div>
+            )}
+
+            {errorMsg && (
+              <div className="rounded-xl bg-[#FF453A]/15 px-3 py-2 text-xs text-[#FF6961]">
+                {errorMsg}
+              </div>
+            )}
+
+            {skippedRows.length > 0 && (
+              <div className="max-h-32 overflow-y-auto rounded-xl bg-[#0B0B0E] p-3 ring-1 ring-white/[0.07] space-y-1 text-xs">
+                <div className="text-[11px] font-medium text-[#A1A1AA]">Skipped rows</div>
+                {skippedRows.map((item, idx) => (
+                  <div key={idx} className="font-mono-num text-[11px] text-[#FF6961]">
+                    {item.label}: {item.reason}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2 pt-3 border-t border-white/[0.07]">
+              <div>
+                {notionSyncConfig && (
+                  <button
+                    type="button"
+                    disabled={isSyncingNotion}
+                    onClick={() => {
+                      onDisconnectNotion();
+                      setWorkerUrl('');
+                      setSyncKey('');
+                      setSkippedRows([]);
+                      setStatusMsg('Disconnected Notion Sync on this browser');
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium text-[#A1A1AA] transition hover:bg-white/[0.06] hover:text-[#FF6961] disabled:opacity-40"
+                  >
+                    <Unlink className="h-3.5 w-3.5" />
+                    <span>Disconnect</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="rounded-xl px-4 py-2 text-xs font-medium text-[#A1A1AA] transition hover:bg-white/[0.06] hover:text-[#F5F5F7]"
+                >
+                  Close
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSyncingNotion || !workerUrl.trim() || !syncKey.trim()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#F5F5F7] px-4 py-2 text-xs font-semibold text-black transition hover:bg-white active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${isSyncingNotion ? 'animate-spin' : ''}`}
+                  />
+                  <span>
+                    {isSyncingNotion
+                      ? 'Syncing...'
+                      : notionSyncConfig
+                        ? 'Sync Now'
+                        : 'Connect & Sync'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </form>
         ) : (
           <div className="mt-5 space-y-2.5">
             <div className="overflow-hidden rounded-2xl bg-[#0B0B0E] ring-1 ring-white/[0.07] divide-y divide-white/[0.06]">
