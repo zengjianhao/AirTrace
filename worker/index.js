@@ -178,13 +178,8 @@ export default {
       return jsonResponse({ error: 'Method not allowed' }, 405, request, env);
     }
 
-    if (!env.NOTION_TOKEN || !env.NOTION_DATABASE_ID || !env.SYNC_KEY) {
-      return jsonResponse(
-        { error: 'Worker missing NOTION_TOKEN, NOTION_DATABASE_ID, or SYNC_KEY' },
-        500,
-        request,
-        env
-      );
+    if (!env.SYNC_KEY) {
+      return jsonResponse({ error: 'Worker missing SYNC_KEY' }, 500, request, env);
     }
 
     const authHeader = request.headers.get('Authorization') || '';
@@ -195,9 +190,19 @@ export default {
       return jsonResponse({ error: 'Unauthorized' }, 401, request, env);
     }
 
+    if (!env.NOTION_TOKEN || !env.NOTION_DATABASE_ID) {
+      return jsonResponse(
+        { error: 'Worker missing NOTION_TOKEN or NOTION_DATABASE_ID' },
+        500,
+        request,
+        env
+      );
+    }
+
     try {
       const dbId = normalizeUuid(env.NOTION_DATABASE_ID);
       const rows = await queryAllNotionRows(String(env.NOTION_TOKEN).trim(), dbId);
+      console.log(JSON.stringify({ event: 'notion_sync_ok', count: rows.length }));
       return jsonResponse(
         {
           syncedAt: new Date().toISOString(),
@@ -209,8 +214,10 @@ export default {
         env
       );
     } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to query Notion';
+      console.error(JSON.stringify({ event: 'notion_sync_error', message }));
       return jsonResponse(
-        { error: err instanceof Error ? err.message : 'Failed to query Notion' },
+        { error: message },
         502,
         request,
         env
